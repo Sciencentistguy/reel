@@ -50,6 +50,9 @@ pub struct ImportConfig {
     pub videoconverter: String,
     /// Extra videoconverter arguments for the `remux` operation, such as `--anime`.
     pub remux_args: Vec<String>,
+    /// Have the `remux` operation mux sidecar subtitles into the new file. Those it leaves out
+    /// are copied beside it, as they all are without this. Needs `subtitles` too.
+    pub mux_subtitles: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +121,7 @@ impl Default for ImportConfig {
             timid: false,
             videoconverter: "videoconverter".into(),
             remux_args: Vec::new(),
+            mux_subtitles: false,
         }
     }
 }

@@ -41,6 +41,7 @@ strong_match = 0.08     # matches at or below this distance are applied unprompt
 timid = false           # always ask, even about certain matches
 videoconverter = "videoconverter"  # program used by the remux operation
 remux_args = []         # extra videoconverter arguments, e.g. ["--anime"]
+mux_subtitles = false   # have remuxes mux sidecar subtitles in
 
 [naming]
 id_tags = true          # {tmdb-123} / {tvdb-123} folder tags
@@ -55,7 +56,7 @@ tvdb_language = "eng"
 ```
 
 The `remux` operation needs [videoconverter](https://github.com/Sciencentistguy/videoconverter)
-0.5 or later; see [Remuxing](#remuxing).
+0.5 or later, or 0.6 with `mux_subtitles`; see [Remuxing](#remuxing).
 
 Films are always matched against TMDB. Shows are matched against TVDB by default, or TMDB with
 `tv_source = "tmdb"`. `ffprobe` (from ffmpeg) must be on `PATH` for media information.
@@ -172,11 +173,16 @@ modification time are only recognised by the duplicate check.
 [videoconverter](https://github.com/Sciencentistguy/videoconverter), which keeps the first video
 stream and the audio and subtitle streams in the languages it is told to keep, and turns raw PCM
 audio into FLAC. reel always passes `--copy-video`, so video is never re-encoded. The source is
-left where it is, as with `copy`, and sidecar subtitles are copied beside the new file rather than
-muxed in.
+left where it is, as with `copy`, and sidecar subtitles are copied beside the new file.
+
+With `mux_subtitles = true`, `.srt` and `.ass` sidecars are muxed into the new file instead, with
+the language and the forced and SDH flags that their names give (`.en.forced.srt`). videoconverter
+chooses among them by language just as it does the video's own subtitles, and any it leaves out,
+including other formats and text that isn't UTF-8 or UTF-16, are still copied beside the file.
+`subtitles = false` ignores sidecars either way.
 
 Before asking anything, reel runs `videoconverter --version` and stops if the program is missing
-or older than 0.5. Remuxes are queued until every group has been decided, so no prompt waits on
+or too old. Remuxes are queued until every group has been decided, so no prompt waits on
 one, and then all handed to a single videoconverter, which runs them in parallel: one per CPU core
 unless `remux_args` includes something like `["--parallel", "2"]`, which suits spinning disks or
 network storage better. Each is written under a hidden `.….partial.mkv` name and renamed into
