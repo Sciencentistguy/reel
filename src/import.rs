@@ -1037,6 +1037,8 @@ struct Importer<'a> {
     summary: Summary,
     /// videoconverter arguments for the remux operation.
     remux_args: Vec<String>,
+    /// Whether remuxes mux sidecar subtitles in.
+    mux_subtitles: bool,
     /// Remuxes waiting until every group has been decided, so prompts never wait on them.
     queued: Vec<QueuedRemux>,
     /// Asks what to do with a new version of something already in the library. Without it,
@@ -1299,13 +1301,21 @@ impl Importer<'_> {
                     .is_some_and(|old| old.path == job.destination),
             })
             .collect();
-        let outcomes = remux::remux(&self.config.import.videoconverter, &self.remux_args, &jobs);
+        let program = &self.config.import.videoconverter;
+        let muxed = match self.mux_subtitles {
+            true => remux::muxed_sidecars(program, &self.remux_args, &jobs).unwrap_or_else(|err| {
+                eprintln!("  warning: {err:#}; copying every sidecar subtitle");
+                vec![Vec::new(); jobs.len()]
+            }),
+            false => vec![Vec::new(); jobs.len()],
+        };
+        let outcomes = remux::remux(program, &self.remux_args, &jobs);
         let mut interrupted = 0;
-        for (job, outcome) in queued.into_iter().zip(outcomes) {
+        for ((job, outcome), muxed) in queued.into_iter().zip(outcomes).zip(muxed) {
             let root = naming::library_root(self.config, job.item.kind).to_path_buf();
             let parent = job.destination.parent().map(Path::to_path_buf);
             let source = job.source.clone();
-            let Err(err) = outcome.and_then(|()| self.record_remux(job)) else {
+            let Err(err) = outcome.and_then(|()| self.record_remux(job, &muxed)) else {
                 continue;
             };
             if let Some(parent) = parent {
@@ -1324,8 +1334,9 @@ impl Importer<'_> {
         }
     }
 
-    /// Records a finished remux, describing the new file rather than its source.
-    fn record_remux(&mut self, job: QueuedRemux) -> Result<()> {
+    /// Records a finished remux, describing the new file rather than its source, and copies the
+    /// sidecars that are not `muxed` into it.
+    fn record_remux(&mut self, job: QueuedRemux, muxed: &[PathBuf]) -> Result<()> {
         let QueuedRemux {
             mut item,
             source,
@@ -1337,6 +1348,12 @@ impl Importer<'_> {
         }
         if self.config.import.subtitles {
             for (sidecar, suffix) in naming::sidecars(&source) {
+                if sidecar
+                    .canonicalize()
+                    .is_ok_and(|path| muxed.contains(&path))
+                {
+                    continue;
+                }
                 let target = naming::sidecar_destination(&destination, &suffix);
                 if let Err(err) = fileops::transfer(&sidecar, &target, Operation::Copy) {
                     eprintln!("  warning: {err:#}");
@@ -1500,9 +1517,10 @@ fn run_with(
     }
 
     let operation = options.operation.unwrap_or(config.import.operation);
+    let mux_subtitles = config.import.subtitles && config.import.mux_subtitles;
     // Found out before any prompt, rather than once per file after them all.
     if operation == Operation::Remux && !adopt && !options.pretend {
-        remux::check(&config.import.videoconverter)?;
+        remux::check(&config.import.videoconverter, mux_subtitles)?;
     }
 
     let interactive = !options.quiet && io::stdin().is_terminal();
@@ -1517,7 +1535,11 @@ fn run_with(
         claimed: HashSet::new(),
         versioned: false,
         summary: Summary::default(),
-        remux_args: [&config.import.remux_args[..], &options.remux_args[..]].concat(),
+        remux_args: remux::arguments(
+            mux_subtitles,
+            &[&config.import.remux_args, &options.remux_args],
+        ),
+        mux_subtitles,
         queued: Vec::new(),
         resolve,
     };
@@ -2729,6 +2751,35 @@ mod tests {
         let rows = env.rows();
         assert_eq!(rows[0].path, destination);
         assert_eq!(rows[0].size, 8, "the stamp is the remuxed file's");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecars_not_muxed_in_are_copied() {
+        let mut env = Env::new();
+        let muxed = env.write("in/Heat.1995.en.srt", "subs");
+        env.write("in/Heat.1995.fr.srt", "subs");
+        env.write("in/Heat.1995.mp4", "video");
+        let plan = format!(
+            "case \"$*\" in --plan*) echo '{{\"output\":\"'\"$out\"'\",\"external_subs\":[\"{}\"],\
+             \"audio\":[],\"subtitles\":[{{\"file\":1,\"index\":0,\"codec\":\"subrip\",\
+             \"copy\":true}}]}}';; *) echo remuxed > \"$out\";; esac",
+            muxed.display()
+        );
+        fake_videoconverter(&mut env, &plan);
+        env.config.import.mux_subtitles = true;
+        let err = env.import(&options(&env, &["in"])).unwrap_err();
+        assert!(format!("{err:#}").contains("0.6 or later"));
+
+        let program = env.path("videoconverter");
+        let script = std::fs::read_to_string(&program).unwrap();
+        remux::write_script(&program, &script.replace("0.5.0", "0.6.0"));
+        env.import(&options(&env, &["in"])).unwrap();
+        let video = env.path(HEAT);
+        assert!(video.exists());
+        assert!(!video.with_extension("en.srt").exists());
+        assert!(video.with_extension("fr.srt").exists());
+        assert!(muxed.exists(), "the source's sidecars stay");
     }
 
     #[cfg(unix)]

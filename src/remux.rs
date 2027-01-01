@@ -2,14 +2,14 @@
 
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
 use crate::fileops::partial_path;
-use crate::model::MediaInfo;
+use crate::model::{MediaInfo, SubtitleStream};
 
 /// Returned when the user pressed Ctrl-C during a remux.
 #[derive(Debug)]
@@ -96,8 +96,17 @@ fn finish(program: &str, job: &Job, status: &Result<ExitStatus>) -> Result<()> {
 /// The oldest videoconverter with the options `remux` passes.
 const MINIMUM_VERSION: (u32, u32) = (0, 5);
 
+/// The oldest videoconverter that tags the sidecars it muxes in and says which those are.
+const MINIMUM_MUXING_VERSION: (u32, u32) = (0, 6);
+
+/// The arguments for every remux: whether to mux sidecar subtitles in, then the user's own.
+pub fn arguments(mux_subtitles: bool, extra: &[&[String]]) -> Vec<String> {
+    let leave_sidecars = (!mux_subtitles).then(|| "--no-external-subs".to_string());
+    leave_sidecars.into_iter().chain(extra.concat()).collect()
+}
+
 /// Fails unless `program` runs and is a videoconverter new enough for `remux`.
-pub fn check(program: &str) -> Result<()> {
+pub fn check(program: &str, mux_subtitles: bool) -> Result<()> {
     let output = Command::new(program)
         .arg("--version")
         .stdin(Stdio::null())
@@ -106,11 +115,15 @@ pub fn check(program: &str) -> Result<()> {
         .with_context(|| format!("cannot run {program}, which the remux operation needs"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let line = stdout.lines().next().unwrap_or_default().trim();
-    let (major, minor) = MINIMUM_VERSION;
+    let (minimum, purpose) = match mux_subtitles {
+        true => (MINIMUM_MUXING_VERSION, "muxing subtitles"),
+        false => (MINIMUM_VERSION, "the remux operation"),
+    };
+    let (major, minor) = minimum;
     match parse_version(line) {
-        Some(version) if version >= MINIMUM_VERSION => Ok(()),
+        Some(version) if version >= minimum => Ok(()),
         Some(_) => bail!(
-            "the remux operation needs videoconverter {major}.{minor} or later, but {program} is {line:?}"
+            "{purpose} needs videoconverter {major}.{minor} or later, but {program} is {line:?}"
         ),
         None => bail!("cannot tell which videoconverter {program} is from its version {line:?}"),
     }
@@ -126,45 +139,90 @@ fn parse_version(line: &str) -> Option<(u32, u32)> {
 /// The tracks a remux of a file keeps, in their output order.
 #[derive(Debug, Deserialize)]
 pub struct Plan {
+    output: PathBuf,
+    /// The sidecars read. The first is `Planned::file` 1.
+    #[serde(default)]
+    external_subs: Vec<PathBuf>,
     audio: Vec<Planned>,
     subtitles: Vec<Planned>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Planned {
-    /// 0 for the video file itself; reel never asks for subtitle files to be muxed in.
+    /// 0 for the video file itself, then any sidecars.
     file: usize,
     index: u32,
     codec: String,
     copy: bool,
+    /// These describe subtitles only, and only from videoconverter 0.6.
+    language: Option<String>,
+    title: Option<String>,
+    #[serde(default)]
+    forced: bool,
+    #[serde(default)]
+    hearing_impaired: bool,
 }
 
 /// Asks videoconverter which tracks remuxing `source` with `args` would keep, without remuxing.
 pub fn plan(program: &str, args: &[String], source: &Path) -> Result<Plan> {
-    let output = Command::new(program)
-        .args(["--plan", "--copy-video", "--no-external-subs"])
-        .args(args)
-        .arg("--output")
-        .arg(std::env::temp_dir().join("reel-plan.mkv"))
+    let output = std::env::temp_dir().join("reel-plan.mkv");
+    plans(program, args, &[(source, output)])?
+        .pop()
+        .with_context(|| format!("{program} cannot plan a remux of {}", source.display()))
+}
+
+/// The plans for remuxing each source to its output, leaving out any that cannot be planned.
+fn plans(program: &str, args: &[String], jobs: &[(&Path, PathBuf)]) -> Result<Vec<Plan>> {
+    let mut command = Command::new(program);
+    command.args(["--plan", "--copy-video"]).args(args);
+    for (_, output) in jobs {
+        command.arg("--output").arg(output);
+    }
+    let output = command
         .arg("--")
-        .arg(source)
+        .args(jobs.iter().map(|(source, _)| source))
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .with_context(|| format!("cannot run {program}"))?;
-    if !output.status.success() {
-        bail!("{program} cannot plan a remux of {}", source.display());
-    }
-    // Only the plan is JSON; any log lines around it are not.
-    String::from_utf8_lossy(&output.stdout)
+    // Only the plans are JSON; any log lines around them are not.
+    Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
-        .find_map(|line| serde_json::from_str(line).ok())
-        .with_context(|| format!("{program} gave no plan for {}", source.display()))
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect())
+}
+
+/// The sidecars that remuxing each job will mux in, as absolute paths with symlinks resolved.
+pub fn muxed_sidecars(program: &str, args: &[String], jobs: &[Job]) -> Result<Vec<Vec<PathBuf>>> {
+    let outputs: Vec<_> = jobs
+        .iter()
+        .map(|job| (job.source, partial_path(job.destination)))
+        .collect();
+    let plans = plans(program, args, &outputs)?;
+    Ok(outputs
+        .iter()
+        .map(|(_, output)| {
+            plans
+                .iter()
+                .find(|plan| plan.output == *output)
+                .map(Plan::muxed_sidecars)
+                .unwrap_or_default()
+        })
+        .collect())
 }
 
 impl Plan {
+    fn muxed_sidecars(&self) -> Vec<PathBuf> {
+        self.subtitles
+            .iter()
+            .filter_map(|planned| self.external_subs.get(planned.file.checked_sub(1)?))
+            .filter_map(|path| path.canonicalize().ok())
+            .collect()
+    }
+
     /// `media`, a probe of the source, as the remuxed file would have it: only the tracks
-    /// kept, in their new order, with the codecs of any that are re-encoded.
+    /// kept, in their new order, with the codecs of any that are re-encoded, and the sidecars
+    /// muxed in.
     pub fn apply(&self, media: &MediaInfo) -> MediaInfo {
         fn keep<T: Clone>(
             planned: &[Planned],
@@ -198,22 +256,41 @@ impl Plan {
                     stream.atmos = false;
                 },
             ),
-            subtitles: keep(
-                &self.subtitles,
-                &media.subtitles,
-                |stream| stream.index,
-                |stream, codec| stream.codec = Some(codec.to_string()),
-            ),
+            subtitles: self
+                .subtitles
+                .iter()
+                .filter_map(|planned| match planned.file {
+                    0 => keep(
+                        std::slice::from_ref(planned),
+                        &media.subtitles,
+                        |stream| stream.index,
+                        |stream, codec| stream.codec = Some(codec.to_string()),
+                    )
+                    .pop(),
+                    _ => Some(planned.sidecar_stream()),
+                })
+                .collect(),
             ..media.clone()
+        }
+    }
+}
+
+impl Planned {
+    fn sidecar_stream(&self) -> SubtitleStream {
+        SubtitleStream {
+            title: self.title.clone(),
+            language: self.language.clone(),
+            codec: Some(self.codec.clone()),
+            forced: self.forced,
+            sdh: self.hearing_impaired,
+            index: None,
         }
     }
 }
 
 fn run(program: &str, args: &[String], jobs: &[&Job]) -> Result<ExitStatus> {
     let mut command = Command::new(program);
-    command
-        .args(["--yes", "--copy-video", "--no-external-subs"])
-        .args(args);
+    command.args(["--yes", "--copy-video"]).args(args);
     for job in jobs {
         command.arg("--output").arg(partial_path(job.destination));
     }
@@ -343,7 +420,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for version in ["0.5.0", "0.12.1", "1.0.0"] {
             let program = version_script(dir.path(), &format!("echo videoconverter {version}"));
-            check(&program).unwrap();
+            check(&program, false).unwrap();
         }
     }
 
@@ -351,7 +428,7 @@ mod tests {
     fn older_versions_fail_the_check_naming_both() {
         let dir = tempfile::tempdir().unwrap();
         let program = version_script(dir.path(), "echo videoconverter 0.4.0");
-        let err = format!("{:#}", check(&program).unwrap_err());
+        let err = format!("{:#}", check(&program, false).unwrap_err());
         assert!(
             err.contains("0.5 or later") && err.contains("0.4.0"),
             "{err}"
@@ -362,9 +439,9 @@ mod tests {
     fn other_programs_and_missing_ones_fail_the_check() {
         let dir = tempfile::tempdir().unwrap();
         let program = version_script(dir.path(), "echo ffmpeg version 8.0");
-        assert!(check(&program).is_err());
+        assert!(check(&program, false).is_err());
         let missing = dir.path().join("missing").to_string_lossy().into_owned();
-        assert!(check(&missing).is_err());
+        assert!(check(&missing, false).is_err());
     }
 
     #[test]
@@ -451,7 +528,7 @@ mod tests {
         write_script(
             &program,
             "#!/bin/sh\necho \"$@\" > \"$0.args\"\necho 'WARN some log line'\n\
-             echo '{\"input\":\"in.mkv\",\"output\":\"x\",\"video\":[],\
+             echo '{\"input\":\"in.mkv\",\"output\":\"x\",\"new\":1,\"video\":[],\
              \"audio\":[{\"file\":0,\"index\":2,\"codec\":\"flac\",\"copy\":true}],\"subtitles\":[]}'\n",
         );
         let program = program.to_string_lossy().into_owned();
@@ -459,7 +536,7 @@ mod tests {
         assert_eq!(plan.audio.len(), 1);
         let args = fs::read_to_string(format!("{program}.args")).unwrap();
         assert!(
-            args.starts_with("--plan --copy-video --no-external-subs --anime --output "),
+            args.starts_with("--plan --copy-video --anime --output "),
             "{args}"
         );
         assert!(args.ends_with(" -- in.mkv\n"), "{args}");
@@ -475,7 +552,7 @@ mod tests {
 
     #[test]
     fn a_plan_keeps_reorders_and_recodes_tracks() {
-        use crate::model::{AudioStream, SubtitleStream};
+        use crate::model::AudioStream;
         let audio = |index, language: &str, codec: &str| AudioStream {
             index: Some(index),
             language: Some(language.into()),
@@ -501,8 +578,14 @@ mod tests {
             index,
             codec: codec.into(),
             copy,
+            language: None,
+            title: None,
+            forced: false,
+            hearing_impaired: false,
         };
         let plan = Plan {
+            output: PathBuf::new(),
+            external_subs: vec![],
             audio: vec![planned(2, "flac", true), planned(3, "flac", false)],
             subtitles: vec![],
         };
@@ -530,6 +613,55 @@ mod tests {
     }
 
     #[test]
+    fn sidecars_are_left_alone_unless_muxing_is_asked_for() {
+        let anime = ["--anime".to_string()];
+        assert_eq!(
+            arguments(false, &[&anime, &[]]),
+            ["--no-external-subs", "--anime"]
+        );
+        assert_eq!(arguments(true, &[&[], &anime]), ["--anime"]);
+    }
+
+    #[test]
+    fn a_plan_includes_muxed_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["Film.en.forced.srt", "Film.fr.srt"].map(|name| dir.path().join(name));
+        for path in &paths {
+            fs::write(path, "subs").unwrap();
+        }
+        let plan: Plan = serde_json::from_value(serde_json::json!({
+            "output": "x",
+            "external_subs": paths,
+            "audio": [],
+            "subtitles": [
+                {"file": 1, "index": 0, "codec": "subrip", "copy": true, "language": "eng",
+                 "title": "English [Forced]", "forced": true, "hearing_impaired": false},
+                {"file": 0, "index": 4, "codec": "ass", "copy": true, "language": "eng",
+                 "title": "English", "forced": false, "hearing_impaired": false},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(plan.muxed_sidecars(), [paths[0].canonicalize().unwrap()]);
+
+        let embedded = SubtitleStream {
+            index: Some(4),
+            ..SubtitleStream::default()
+        };
+        let remuxed = plan.apply(&MediaInfo {
+            subtitles: vec![embedded.clone()],
+            ..MediaInfo::default()
+        });
+        let forced = SubtitleStream {
+            title: Some("English [Forced]".into()),
+            language: Some("eng".into()),
+            codec: Some("subrip".into()),
+            forced: true,
+            ..SubtitleStream::default()
+        };
+        assert_eq!(remuxed.subtitles, [forced, embedded]);
+    }
+
+    #[test]
     fn a_replacing_remux_overwrites_its_destination() {
         let dir = tempfile::tempdir().unwrap();
         let program = fake(dir.path(), "echo remuxed > \"$out\"");
@@ -552,7 +684,7 @@ mod tests {
         one(&program, &["--anime".into()], &destination).unwrap();
         let args = fs::read_to_string(format!("{program}.args")).unwrap();
         let expected = format!(
-            "--yes --copy-video --no-external-subs --anime --output {} -- source.mp4\n",
+            "--yes --copy-video --anime --output {} -- source.mp4\n",
             partial_path(&destination).display()
         );
         assert_eq!(args, expected);
